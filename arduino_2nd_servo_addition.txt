@@ -1,0 +1,117 @@
+#include <Servo.h>
+
+// -------- Servos --------
+Servo head;
+Servo steering;
+
+const int HEAD_PIN = 9;
+const int STEERING_PIN = 10;
+
+// -------- Steering tuning --------
+const int STEER_CENTER = 90;   // adjust if wheels not straight
+const int STEER_RANGE = 13;    // +/- range for steering
+
+// -------- Motor pins --------
+const int EN1_PIN = 5;
+const int IN1_PIN = 7;
+const int IN2_PIN = 8;
+
+int motorSpeed = 180;
+
+// -------- Motor functions --------
+void motorStop() {
+  digitalWrite(IN1_PIN, LOW);
+  digitalWrite(IN2_PIN, LOW);
+  analogWrite(EN1_PIN, 0);
+}
+
+void motorForward(int pwm) {
+  digitalWrite(IN1_PIN, HIGH);
+  digitalWrite(IN2_PIN, LOW);
+  analogWrite(EN1_PIN, pwm);
+}
+
+void motorBackward(int pwm) {
+  digitalWrite(IN1_PIN, LOW);
+  digitalWrite(IN2_PIN, HIGH);
+  analogWrite(EN1_PIN, pwm);
+}
+
+// -------- Setup --------
+void setup() {
+  Serial.begin(115200);
+
+  // Attach servos
+  head.attach(HEAD_PIN);
+  steering.attach(STEERING_PIN);
+
+  // Center both
+  head.write(90);
+  steering.write(STEER_CENTER);
+
+  pinMode(EN1_PIN, OUTPUT);
+  pinMode(IN1_PIN, OUTPUT);
+  pinMode(IN2_PIN, OUTPUT);
+
+  motorStop();
+
+  Serial.println("Ready");
+}
+
+// -------- Main loop --------
+void loop() {
+  if (Serial.available() > 0) {
+    char cmd = Serial.read();
+
+    switch (cmd) {
+
+      // -------- Motor --------
+      case 'w':
+        motorForward(motorSpeed);
+        Serial.println("Forward");
+        break;
+
+      case 's':
+        motorBackward(motorSpeed);
+        Serial.println("Backward");
+        break;
+
+      case 'x':
+        motorStop();
+        Serial.println("Stop");
+        break;
+
+      // -------- Steering (±13°) --------
+      case 'a':
+        steering.write(STEER_CENTER - STEER_RANGE);  // left
+        Serial.println("Steer Left");
+        break;
+
+      case 'd':
+        steering.write(STEER_CENTER + STEER_RANGE);  // right
+        Serial.println("Steer Right");
+        break;
+
+      case 'c':
+        steering.write(STEER_CENTER);  // center
+        Serial.println("Steer Center");
+        break;
+
+      // -------- Head (wide range) --------
+      case 'j':
+        head.write(40);   // look left
+        Serial.println("Head Left");
+        break;
+
+      case 'l':
+        head.write(140);  // look right
+        Serial.println("Head Right");
+        break;
+
+      case 'k':
+        head.write(90);   // center
+        Serial.println("Head Center");
+        break;
+    }
+  }
+}

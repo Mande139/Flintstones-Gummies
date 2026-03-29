@@ -1,0 +1,82 @@
+#include <Servo.h>
+
+Servo steering;
+
+const int SERVO_PIN = 9;
+
+const int EN1_PIN = 5;   // L293D pin 1
+const int IN1_PIN = 7;   // L293D pin 2
+const int IN2_PIN = 8;   // L293D pin 7
+
+int servoAngle = 90;
+int motorSpeed = 180;
+
+char lastCmd = '\0';
+
+void motorStop() {
+  digitalWrite(IN1_PIN, LOW);
+  digitalWrite(IN2_PIN, LOW);
+  analogWrite(EN1_PIN, 0);
+}
+
+void motorForward(int pwm) {
+  digitalWrite(IN1_PIN, HIGH);
+  digitalWrite(IN2_PIN, LOW);
+  analogWrite(EN1_PIN, pwm);
+}
+
+void motorBackward(int pwm) {
+  digitalWrite(IN1_PIN, LOW);
+  digitalWrite(IN2_PIN, HIGH);
+  analogWrite(EN1_PIN, pwm);
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  steering.attach(SERVO_PIN);
+  steering.write(servoAngle);
+
+  pinMode(EN1_PIN, OUTPUT);
+  pinMode(IN1_PIN, OUTPUT);
+  pinMode(IN2_PIN, OUTPUT);
+
+  motorStop();
+  Serial.println("Ready");
+}
+
+void loop() {
+  if (Serial.available() > 0) {
+    char cmd = Serial.read();
+
+    if (cmd == lastCmd) return;
+    lastCmd = cmd;
+
+    switch (cmd) {
+      case 'w':
+        motorForward(motorSpeed);
+        Serial.println("Forward");
+        break;
+
+      case 'x':
+        motorStop();
+        Serial.println("Stop");
+        break;
+
+      case 'a':
+        steering.write(60);
+        Serial.println("Left");
+        break;
+
+      case 'd':
+        steering.write(120);
+        Serial.println("Right");
+        break;
+
+      case 'c':
+        steering.write(90);
+        Serial.println("Center");
+        break;
+    }
+  }
+}
