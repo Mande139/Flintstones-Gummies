@@ -1,0 +1,361 @@
+import cv2
+import serial
+import time
+import subprocess
+import shlex
+import os
+
+PORT = "/dev/ttyACM0"
+BAUD = 115200
+AUDIO_DEVICE = "plughw:0,0"
+
+# ---------- TTS ----------
+VOICE_COOLDOWN = 1.5
+last_spoken_text = None
+last_spoken_time = 0
+tts_proc = None
+
+def caveman_say(text, force=False):
+    global last_spoken_text, last_spoken_time, tts_proc
+    now = time.time()
+
+    # Don't stack lots of speech processes
+    if tts_proc is not None and tts_proc.poll() is None:
+        return
+
+    if not force:
+        if text == last_spoken_text and (now - last_spoken_time) < VOICE_COOLDOWN:
+            return
+
+    quoted_text = shlex.quote(text)
+    cmd = f'espeak-ng -s 130 --stdout {quoted_text} | aplay -q -D {AUDIO_DEVICE}'
+    tts_proc = subprocess.Popen(cmd, shell=True)
+
+    last_spoken_text = text
+    last_spoken_time = now
+
+# ---------- Serial ----------
+ser = serial.Serial(PORT, BAUD, timeout=0.1)
+time.sleep(2)
+
+last_serial_cmd = None
+last_serial_time = 0
+SERIAL_REPEAT_TIME = 0.25
+
+def send_cmd(cmd):
+    global last_serial_cmd, last_serial_time
+    now = time.time()
+    if cmd != last_serial_cmd or (now - last_serial_time) > SERIAL_REPEAT_TIME:
+        ser.write(cmd.encode())
+        last_serial_cmd = cmd
+        last_serial_time = now
+
+# ---------- Load dinosaur reference ----------
+dino_path = os.path.expanduser("~/Desktop/dino.jpg")
+print("Loading dinosaur image from:", dino_path)
+
+ref = cv2.imread(dino_path, cv2.IMREAD_GRAYSCALE)
+if ref is None:
+    raise SystemExit(f"ERROR: Could not load dinosaur image from {dino_path}")
+
+# Shrink reference image if it's huge
+MAX_REF_W = 320
+if ref.shape[1] > MAX_REF_W:
+    scale = MAX_REF_W / ref.shape[1]
+    ref = cv2.resize(ref, (int(ref.shape[1] * scale), int(ref.shape[0] * scale)))
+
+orb = cv2.ORB_create(nfeatures=600)
+kp_ref, des_ref = orb.detectAndCompute(ref, None)
+
+if des_ref is None or len(kp_ref) < 10:
+    raise SystemExit("ERROR: dino.jpg does not have enough detectable features")
+
+bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+
+# ---------- Tuning ----------
+# Dino matching
+DINO_MIN_MATCHES = 18
+DINO_CENTER_TOL = 40          # in display pixels
+DINO_COOLDOWN = 2.0
+DINO_CHECK_EVERY_N_FRAMES = 4
+DINO_MEMORY_TIME = 0.5        # seconds to keep last dino result alive
+
+# Fallback obstacle detection
+THRESH_VALUE = 100
+STOP_FILL_RATIO = 0.20
+
+# Motion timing
+OBSTACLE_CONFIRM_TIME = 0.35
+STOP_BEFORE_TURN_TIME = 0.25
+TURN_LEFT_HOLD_TIME = 0.25
+REVERSE_TIME = 0.60
+RECENTER_TIME = 0.35
+STOP_AFTER_RECENTER_TIME = 0.20
+
+# Detection resolution
+DETECT_W = 320
+DETECT_H = 240
+
+state = "DRIVING"
+state_start = time.time()
+obstacle_since = None
+last_dino_time = 0
+frame_count = 0
+
+# Cache the most recent dino detection result
+cached_dino_found = False
+cached_dino_box = None
+cached_dino_matches = 0
+cached_dino_timestamp = 0
+
+cap = cv2.VideoCapture(0)
+if not cap.isOpened():
+    raise SystemExit("ERROR: Could not open webcam")
+
+# Speed optimizations
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, DETECT_W)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, DETECT_H)
+cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+caveman_say("Unga bunga. Dino hunt begin.", force=True)
+
+def detect_dinosaur_small(frame_small):
+    gray = cv2.cvtColor(frame_small, cv2.COLOR_BGR2GRAY)
+    kp_frame, des_frame = orb.detectAndCompute(gray, None)
+
+    if des_frame is None or len(kp_frame) < 10:
+        return False, None, 0
+
+    matches = bf.match(des_ref, des_frame)
+    if len(matches) == 0:
+        return False, None, 0
+
+    matches = sorted(matches, key=lambda m: m.distance)
+
+    # Use only the best few matches
+    good = matches[:30]
+
+    if len(good) < DINO_MIN_MATCHES:
+        return False, None, len(good)
+
+    pts = [kp_frame[m.trainIdx].pt for m in good]
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+
+    x1, x2 = int(min(xs)), int(max(xs))
+    y1, y2 = int(min(ys)), int(max(ys))
+
+    # Reject tiny detections
+    if (x2 - x1) < 20 or (y2 - y1) < 20:
+        return False, None, len(good)
+
+    cx = (x1 + x2) // 2
+    cy = (y1 + y2) // 2
+
+    return True, (x1, y1, x2, y2, cx, cy), len(good)
+
+try:
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            print("ERROR: Could not read frame")
+            break
+
+        frame = cv2.flip(frame, 1)
+        h, w = frame.shape[:2]
+        center_x = w // 2
+        now = time.time()
+        frame_count += 1
+
+        # Use a smaller frame for heavy detection work
+        frame_small = cv2.resize(frame, (DETECT_W, DETECT_H))
+
+        # -------- First priority: dinosaur detection --------
+        run_dino_check = (frame_count % DINO_CHECK_EVERY_N_FRAMES == 0)
+
+        if run_dino_check:
+            dino_found_small, dino_box_small, dino_matches = detect_dinosaur_small(frame_small)
+
+            if dino_found_small:
+                # scale small-frame coordinates back to display frame coordinates
+                sx = w / DETECT_W
+                sy = h / DETECT_H
+
+                x1, y1, x2, y2, dino_cx, dino_cy = dino_box_small
+                dino_box = (
+                    int(x1 * sx),
+                    int(y1 * sy),
+                    int(x2 * sx),
+                    int(y2 * sy),
+                    int(dino_cx * sx),
+                    int(dino_cy * sy)
+                )
+
+                cached_dino_found = True
+                cached_dino_box = dino_box
+                cached_dino_matches = dino_matches
+                cached_dino_timestamp = now
+            else:
+                # Don't instantly drop the detection; keep it briefly
+                if now - cached_dino_timestamp > DINO_MEMORY_TIME:
+                    cached_dino_found = False
+                    cached_dino_box = None
+                    cached_dino_matches = 0
+
+        dino_found = cached_dino_found and ((now - cached_dino_timestamp) <= DINO_MEMORY_TIME)
+        dino_box = cached_dino_box
+        dino_matches = cached_dino_matches
+
+        if dino_found and dino_box is not None:
+            x1, y1, x2, y2, dino_cx, dino_cy = dino_box
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 0, 255), 2)
+            cv2.circle(frame, (dino_cx, dino_cy), 6, (255, 0, 255), -1)
+            cv2.putText(
+                frame,
+                f"DINO matches={dino_matches}",
+                (x1, max(30, y1 - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (255, 0, 255),
+                2
+            )
+
+            if now - last_dino_time > DINO_COOLDOWN:
+                caveman_say("Dinosaur! Me charge!", force=True)
+                last_dino_time = now
+
+            # Turn toward the dinosaur until centered
+            if dino_cx < center_x - DINO_CENTER_TOL:
+                send_cmd('a')
+                send_cmd('x')
+                state = "TRACKING_LEFT"
+            elif dino_cx > center_x + DINO_CENTER_TOL:
+                send_cmd('d')
+                send_cmd('x')
+                state = "TRACKING_RIGHT"
+            else:
+                send_cmd('c')
+                send_cmd('w')
+                state = "CHARGING_DINO"
+
+        else:
+            # -------- Fallback: simple obstacle logic --------
+            box_w = w // 3
+            box_h = h // 3
+            x1 = w // 2 - box_w // 2
+            y1 = h // 2 - box_h // 2
+            x2 = x1 + box_w
+            y2 = y1 + box_h
+
+            roi = frame[y1:y2, x1:x2]
+            gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            blur = cv2.GaussianBlur(gray, (9, 9), 0)
+            _, thresh = cv2.threshold(blur, THRESH_VALUE, 255, cv2.THRESH_BINARY_INV)
+
+            obstacle_pixels = cv2.countNonZero(thresh)
+            total_pixels = thresh.shape[0] * thresh.shape[1]
+            fill_ratio = obstacle_pixels / total_pixels
+            obstacle = fill_ratio > STOP_FILL_RATIO
+
+            color = (0, 255, 0) if not obstacle else (0, 0, 255)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            cv2.putText(
+                frame,
+                f"fill={fill_ratio:.2f}",
+                (20, 70),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                color,
+                2
+            )
+
+            if state == "DRIVING" or state.startswith("TRACKING") or state == "CHARGING_DINO":
+                send_cmd('c')
+                send_cmd('w')
+
+                if obstacle:
+                    if obstacle_since is None:
+                        obstacle_since = now
+                    elif (now - obstacle_since) >= OBSTACLE_CONFIRM_TIME:
+                        caveman_say("Rock in way.")
+                        state = "STOPPING"
+                        state_start = now
+                        obstacle_since = None
+                else:
+                    obstacle_since = None
+
+            elif state == "STOPPING":
+                send_cmd('x')
+                if now - state_start > STOP_BEFORE_TURN_TIME:
+                    state = "TURN_LEFT"
+                    state_start = now
+
+            elif state == "TURN_LEFT":
+                send_cmd('a')
+                send_cmd('x')
+                if now - state_start > TURN_LEFT_HOLD_TIME:
+                    caveman_say("Me go back.")
+                    state = "REVERSING"
+                    state_start = now
+
+            elif state == "REVERSING":
+                send_cmd('a')
+                send_cmd('s')
+                if now - state_start > REVERSE_TIME:
+                    caveman_say("Wheel straight.")
+                    state = "RECENTER"
+                    state_start = now
+
+            elif state == "RECENTER":
+                send_cmd('x')
+                send_cmd('c')
+                if now - state_start > RECENTER_TIME:
+                    state = "PAUSE_AFTER_RECENTER"
+                    state_start = now
+
+            elif state == "PAUSE_AFTER_RECENTER":
+                send_cmd('x')
+                if now - state_start > STOP_AFTER_RECENTER_TIME:
+                    state = "DRIVING"
+                    state_start = now
+
+            cv2.imshow("Threshold View", thresh)
+
+        # Common overlay
+        cv2.line(frame, (center_x, 0), (center_x, h), (0, 255, 255), 2)
+        cv2.putText(
+            frame,
+            f"state={state}",
+            (20, 35),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 0),
+            2
+        )
+
+        cv2.imshow("Dino Hunter OpenCV", frame)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'):
+            break
+        elif key == ord('m'):
+            caveman_say("Unga bunga.", force=True)
+        elif key == ord('s'):
+            send_cmd('x')
+            caveman_say("Me stop.", force=True)
+        elif key == ord('j'):
+            send_cmd('a')
+        elif key == ord('l'):
+            send_cmd('d')
+        elif key == ord('k'):
+            send_cmd('c')
+
+finally:
+    try:
+        send_cmd('x')
+        send_cmd('c')
+    except:
+        pass
+    cap.release()
+    ser.close()
+    cv2.destroyAllWindows()
