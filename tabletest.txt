@@ -1,0 +1,93 @@
+import cv2
+import serial
+import time
+
+PORT = "/dev/ttyACM0"
+BAUD = 115200
+
+cap = cv2.VideoCapture(0)
+if not cap.isOpened():
+    print("ERROR: Could not open webcam")
+    raise SystemExit
+
+ser = serial.Serial(PORT, BAUD, timeout=0.1)
+time.sleep(2)
+
+last_cmd = None
+last_send_time = 0
+SEND_INTERVAL = 0.25  # seconds
+
+try:
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            print("ERROR: Could not read frame")
+            break
+
+        frame = cv2.flip(frame, 1)
+        h, w = frame.shape[:2]
+
+        # Center region
+        box_w = w // 3
+        box_h = h // 3
+        x1 = w // 2 - box_w // 2
+        y1 = h // 2 - box_h // 2
+        x2 = x1 + box_w
+        y2 = y1 + box_h
+
+        roi = frame[y1:y2, x1:x2]
+
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (9, 9), 0)
+        _, thresh = cv2.threshold(blur, 100, 255, cv2.THRESH_BINARY_INV)
+
+        obstacle_pixels = cv2.countNonZero(thresh)
+        total_pixels = thresh.shape[0] * thresh.shape[1]
+        fill_ratio = obstacle_pixels / total_pixels
+
+        if fill_ratio > 0.20:
+            status = "STOP"
+            color = (0, 0, 255)
+            cmd = 'x'
+        else:
+            status = "CLEAR"
+            color = (0, 255, 0)
+            cmd = 'w'
+
+        now = time.time()
+        if cmd != last_cmd or (now - last_send_time) > SEND_INTERVAL:
+            ser.write(cmd.encode())
+            last_cmd = cmd
+            last_send_time = now
+
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(frame, f"{status} fill={fill_ratio:.2f} cmd={cmd}",
+                    (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
+
+        cv2.imshow("Auto Table Test", frame)
+        cv2.imshow("Threshold View", thresh)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'):
+            break
+        elif key == ord('s'):
+            ser.write(b'x')
+            print("Manual emergency stop")
+        elif key == ord('j'):
+            ser.write(b'a')
+            print("Manual left")
+        elif key == ord('l'):
+            ser.write(b'd')
+            print("Manual right")
+        elif key == ord('k'):
+            ser.write(b'c')
+            print("Manual center")
+
+finally:
+    try:
+        ser.write(b'x')
+    except:
+        pass
+    cap.release()
+    ser.close()
+    cv2.destroyAllWindows()

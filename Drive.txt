@@ -1,0 +1,45 @@
+import curses
+import serial
+import time
+
+PORT = "/dev/ttyACM0"
+BAUD = 115200
+
+def main(stdscr):
+    ser = serial.Serial(PORT, BAUD, timeout=0.1)
+    time.sleep(2)
+
+    curses.curs_set(0)
+    stdscr.nodelay(True)
+    stdscr.clear()
+    stdscr.addstr(0, 0, "W/S = forward/backward")
+    stdscr.addstr(1, 0, "A/D = steer left/right")
+    stdscr.addstr(2, 0, "X = stop")
+    stdscr.addstr(3, 0, "C = center")
+    stdscr.addstr(4, 0, "Q = quit")
+
+    try:
+        while True:
+            key = stdscr.getch()
+
+            if key == ord('w'):
+                ser.write(b'w')
+            elif key == ord('s'):
+                ser.write(b's')
+            elif key == ord('a'):
+                ser.write(b'a')
+            elif key == ord('d'):
+                ser.write(b'd')
+            elif key == ord('x'):
+                ser.write(b'x')
+            elif key == ord('c'):
+                ser.write(b'c')
+            elif key == ord('q'):
+                break
+
+            time.sleep(0.03)
+    finally:
+        ser.close()
+
+if __name__ == "__main__":
+    curses.wrapper(main)

@@ -1,0 +1,62 @@
+import cv2
+import numpy as np
+
+cap = cv2.VideoCapture(0)
+
+if not cap.isOpened():
+    print("ERROR: Could not open webcam")
+    raise SystemExit
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        print("ERROR: Could not read frame")
+        break
+
+    frame = cv2.flip(frame, 1)
+    h, w = frame.shape[:2]
+
+    # Center region of interest
+    box_w = w // 3
+    box_h = h // 3
+    x1 = w // 2 - box_w // 2
+    y1 = h // 2 - box_h // 2
+    x2 = x1 + box_w
+    y2 = y1 + box_h
+
+    roi = frame[y1:y2, x1:x2]
+
+    # Convert to grayscale and blur
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (9, 9), 0)
+
+    # Threshold dark objects vs lighter floor/background
+    _, thresh = cv2.threshold(blur, 100, 255, cv2.THRESH_BINARY_INV)
+
+    # Count how much of the ROI is occupied
+    obstacle_pixels = cv2.countNonZero(thresh)
+    total_pixels = thresh.shape[0] * thresh.shape[1]
+    fill_ratio = obstacle_pixels / total_pixels
+
+    # Decision
+    if fill_ratio > 0.20:
+        status = "STOP"
+        color = (0, 0, 255)
+    else:
+        status = "CLEAR"
+        color = (0, 255, 0)
+
+    # Draw center box and info
+    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+    cv2.putText(frame, f"{status}  fill={fill_ratio:.2f}",
+                (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
+
+    cv2.imshow("Obstacle Test", frame)
+    cv2.imshow("Threshold View", thresh)
+
+    key = cv2.waitKey(1) & 0xFF
+    if key == ord('q'):
+        break
+
+cap.release()
+cv2.destroyAllWindows()

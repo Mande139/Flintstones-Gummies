@@ -1,0 +1,160 @@
+import cv2
+import serial
+import time
+
+PORT = "/dev/ttyACM0"
+BAUD = 115200
+
+# Vision tuning
+THRESH_VALUE = 100
+STOP_FILL_RATIO = 0.20
+
+# Timing
+OBSTACLE_CONFIRM_TIME = 0.35
+STOP_BEFORE_TURN_TIME = 0.25
+REVERSE_TIME = 0.60
+RECENTER_TIME = 0.35
+STOP_AFTER_RECENTER_TIME = 0.20
+SERIAL_REPEAT_TIME = 0.25
+
+cap = cv2.VideoCapture(0)
+if not cap.isOpened():
+    print("ERROR: Could not open webcam")
+    raise SystemExit
+
+ser = serial.Serial(PORT, BAUD, timeout=0.1)
+time.sleep(2)
+
+state = "DRIVING"
+state_start = time.time()
+obstacle_since = None
+last_serial_cmd = None
+last_serial_time = 0
+
+def send_cmd(cmd):
+    global last_serial_cmd, last_serial_time
+    now = time.time()
+    if cmd != last_serial_cmd or (now - last_serial_time) > SERIAL_REPEAT_TIME:
+        ser.write(cmd.encode())
+        last_serial_cmd = cmd
+        last_serial_time = now
+
+try:
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            print("ERROR: Could not read frame")
+            break
+
+        frame = cv2.flip(frame, 1)
+        h, w = frame.shape[:2]
+
+        # Center detection box
+        box_w = w // 3
+        box_h = h // 3
+        x1 = w // 2 - box_w // 2
+        y1 = h // 2 - box_h // 2
+        x2 = x1 + box_w
+        y2 = y1 + box_h
+
+        roi = frame[y1:y2, x1:x2]
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (9, 9), 0)
+        _, thresh = cv2.threshold(blur, THRESH_VALUE, 255, cv2.THRESH_BINARY_INV)
+
+        obstacle_pixels = cv2.countNonZero(thresh)
+        total_pixels = thresh.shape[0] * thresh.shape[1]
+        fill_ratio = obstacle_pixels / total_pixels
+        obstacle = fill_ratio > STOP_FILL_RATIO
+
+        now = time.time()
+
+        # ----- State machine -----
+        if state == "DRIVING":
+            send_cmd('c')
+            send_cmd('w')
+
+            if obstacle:
+                if obstacle_since is None:
+                    obstacle_since = now
+                elif (now - obstacle_since) >= OBSTACLE_CONFIRM_TIME:
+                    state = "STOPPING"
+                    state_start = now
+                    obstacle_since = None
+            else:
+                obstacle_since = None
+
+        elif state == "STOPPING":
+            send_cmd('x')
+            if now - state_start > STOP_BEFORE_TURN_TIME:
+                state = "TURN_LEFT"
+                state_start = now
+
+        elif state == "TURN_LEFT":
+            send_cmd('a')
+            send_cmd('x')
+            # short hold so servo has time to move left
+            if now - state_start > 0.25:
+                state = "REVERSING"
+                state_start = now
+
+        elif state == "REVERSING":
+            send_cmd('a')   # keep wheel left while backing up
+            send_cmd('s')   # reverse
+            if now - state_start > REVERSE_TIME:
+                state = "RECENTER"
+                state_start = now
+
+        elif state == "RECENTER":
+            send_cmd('x')
+            send_cmd('c')
+            if now - state_start > RECENTER_TIME:
+                state = "PAUSE_AFTER_RECENTER"
+                state_start = now
+
+        elif state == "PAUSE_AFTER_RECENTER":
+            send_cmd('x')
+            if now - state_start > STOP_AFTER_RECENTER_TIME:
+                state = "DRIVING"
+                state_start = now
+
+        color = (0, 255, 0) if not obstacle else (0, 0, 255)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(
+            frame,
+            f"state={state} fill={fill_ratio:.2f} obstacle={obstacle}",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            color,
+            2
+        )
+
+        cv2.imshow("Auto Reverse Avoid Test", frame)
+        cv2.imshow("Threshold View", thresh)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'):
+            break
+        elif key == ord('s'):
+            send_cmd('x')
+            print("Manual stop")
+        elif key == ord('j'):
+            send_cmd('a')
+            print("Manual left")
+        elif key == ord('l'):
+            send_cmd('d')
+            print("Manual right")
+        elif key == ord('k'):
+            send_cmd('c')
+            print("Manual center")
+
+finally:
+    try:
+        ser.write(b'x')
+        ser.write(b'c')
+    except:
+        pass
+    cap.release()
+    ser.close()
+    cv2.destroyAllWindows()
